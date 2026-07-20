@@ -1,0 +1,555 @@
+
+📂 1. Azure Storage
+
+Issue 1: Clients hit HTTP 503 (Server Busy) or ThrottlingError
+ * Description: Applications experience sudden latency spikes or dropped connections when interacting with Azure Storage Blobs/Files.
+ * Troubleshooting Steps:
+   * Navigate to the Storage Account -> Monitoring -> Metrics.
+   * Add the Transactions metric and split it by Response Type. Look for ThrottlingError or ServerBusy responses.
+   * Check if the ingress/egress limits or IOPS are hitting the maximum scale targets for standard storage accounts (e.g., max 20,000 IOPS or 50 Gbps throughput per account).
+ * Resolution:
+   * Scale Up: Migrate workloads requiring high IOPS to Premium Storage (Block Blobs or File Shares).
+   * Architecture Adjustment: Shard the data across multiple storage accounts to break out of single-account volume limits.
+   * Code Implementation: Implement an exponential back-off and retry policy in the client application using the Azure SDK.
+
+Issue 2: Azure File Share mounting fails with Error 53: Network path not found from On-Premises
+ * Description: Administrators or automated tools fail to map an Azure File Share (SMB) from an on-premises machine, though it works perfectly inside an Azure VM.
+ * Troubleshooting Steps:
+   * Execute a network test from the on-premises machine using PowerShell: Test-NetConnection -ComputerName <storage-account-name>.file.core.windows.net -Port 445.
+   * If the connection fails, your local Internet Service Provider (ISP) or corporate perimeter firewall is blocking outbound traffic over port 445 (SMB).
+ * Resolution:
+   * Alternative Protocol: Switch from SMB to NFS (if using Premium File Shares) or use Azure File Sync to cache files on a local server.
+   * VPN/ExpressRoute: Route traffic over a Private Endpoint via an Azure Site-to-Site VPN or ExpressRoute to circumvent public ISP port blocking.
+
+Issue 3: Data Access fails with HTTP 403 (Authorization Failure) / IPAuth
+ * Description: Applications or developers suddenly lose access to Blob/Queue containers, receiving an authorization error.
+ * Troubleshooting Steps:
+   * Check the Networking blade of the storage account. Verify if access is set to "Selected Networks".
+   * Cross-reference the client's public IP or the app's Virtual Network subnet against the allowed list.
+   * Look into Diagnostic Logs (StorageBlobLogs) for the specific CallerIpAddress that triggered the failure.
+ * Resolution:
+   * Whitelist the client's public outbound IP address under the Storage Account Firewalls and virtual networks configuration.
+   * If the traffic is internal, configure a Service Endpoint (Microsoft.Storage) or provision a Private Endpoint within the app's subnet.
+
+Issue 4: Client gets HTTP 403 (Authentication Failed) using Shared Access Signatures (SAS)
+ * Description: External applications uploading or downloading blobs using a dynamically generated SAS token face intermittent or constant 403 errors.
+ * Troubleshooting Steps:
+   * Decode the SAS URL parameters: check the st (start time), se (expiry time), and sp (permissions).
+   * Compare the client system's clock with UTC time; clock skew is a common reason for early rejections.
+   * Verify if the Storage Account access keys were regenerated recently (which invalidates Account-level SAS tokens).
+ * Resolution:
+   * Set the SAS token start time (st) to 15 minutes in the past to safely account for clock drift across distributed servers.
+   * Shift from using account keys to generating SAS tokens backed by User Delegation SAS via Microsoft Entra ID credentials instead.
+
+Issue 5: Storage Account deletion or container data erasure fails
+ * Description: Cloud operations teams are blocked from removing or cleaning up old storage accounts during resource teardowns.
+ * Troubleshooting Steps:
+   * Check the storage account's Locks blade to see if a Delete or ReadOnly Resource Manager lock is applied.
+   * Check the container's Access Policy to determine if an Immutability Policy (WORM) or legal hold is currently active.
+ * Resolution:
+   * Delete the Azure Resource Manager lock if you have the Owner or User Access Administrator role.
+   * If an immutability policy is locked, you must wait for the retention period to expire; if it is unlocked, delete the policy before deleting the container.
+
+
+💻 2. Azure Virtual Machines (VM)
+
+Issue 1: RDP/SSH Connectivity breaks down after an OS/Agent update
+ * Description: A VM is listed as "Running" in the Azure Portal, but engineers cannot establish an RDP (Windows) or SSH (Linux) connection.
+ * Troubleshooting Steps:
+   * Check the Boot Diagnostics blade under the VM console to view the latest screenshot of the OS state (e.g., look for BSOD, Windows updating loops, or Kernel panics).
+   * Use the Reset Password or Reset Configuration Only extension tool from the Portal to re-initialize the remote connection components.
+   * Use the Serial Console tool to directly access the OS command line and bypass network abstractions.
+ * Resolution:
+   * If blocked by a local OS firewall, run an Azure Run Command script to disable it:
+     Set-Net Firewall Profile -Profile Domain,Public,Private -Enabled False
+   * If the OS disk is corrupted, use the VM Repair command to detach the OS disk, fix it via a repair VM, and swap it back.
+
+Issue 2: VM deployment fails with an Allocation Failed or Over constrained Allocation Request error
+ * Description: Automated CI/CD pipelines or manual provisioning attempts fail when spinning up or resizing a VM.
+ * Troubleshooting Steps:
+   * Inspect the deployment error payload details. Allocation Failed means Azure clusters in that specific region/zone lack available physical capacity for the requested SKU size.
+   * Check if the VM is bound to an existing Availability Set or Proximity Placement Group that narrows down allocation options.
+ * Resolution:
+   * Stop all other VMs running in the same Availability Set, then start them all up together to allow Azure fabric to recalculate allocation.
+   * Deploy the VM using a different size/SKU class or deploy it into an adjacent Availability Zone within the region.
+
+Issue 3: Disk I/O Bottlenecks trigger severe application slowdowns
+ * Description: Database engines or web backends on the VM become sluggish, accompanied by extremely high disk queues and latency metrics.
+ * Troubleshooting Steps:
+   * Monitor VM metrics: VM Cached IOPS Consumed Percentage and VM Uncached IOPS Consumed Percentage.
+   * Compare these numbers against the Max IOPS limits of both the specific Managed Disk SKU and the hosting VM size itself.
+ * Resolution:
+   * Resize: Scale up the underlying Managed Disk size (Premium SSD tiers increase IOPS dynamically with size).
+   * Striping: Use OS-level storage pools (Storage Spaces in Windows / LVM in Linux) to stripe multiple disks together.
+   * Host-Caching: Enable ReadOnly host-caching for read-heavy application patterns.
+
+Issue 4: Azure VM Guest Agent shows a Not Ready status
+ * Description: Automated backups, extensions (like custom scripts or monitoring agents), and metric collection fail.
+ * Troubleshooting Steps:
+   * RDP/SSH into the target VM.
+   * Check if the WindowsAzureGuestAgent service (Windows) or waagent daemon (Linux) is stopped or failing to start.
+   * Verify outbound internet connectivity to the Azure WireServer IP address 168.63.129.16 on ports 80 and 32526.
+ * Resolution:
+   * Fix any internal firewalls or local proxy software blocking outbound calls to 168.63.129.16.
+   * Restart the agent service. If it remains corrupt, download and install the latest version of the Azure Guest Agent MSI/package manually.
+
+Issue 5: Unexpected VM reboot or shutdown events
+ * Description: Critical workloads drop unexpectedly without intervention from internal administrative users.
+ * Troubleshooting Steps:
+   * Go to the Azure Activity Log and filter for operations involving the VM resource. Look for Deallocate or PowerOff actions.
+   * Check the Resource Health blade to see if the downtime was caused by an "Unplanned Hardware Maintenance" event.
+ * Resolution:
+   * If the Activity Log shows a User/Service Principal name, correct permissions or fix the automation script responsible.
+   * If caused by platform maintenance, configure Availability Sets or Availability Zones to guarantee your multi-instance application architecture maintains high availability.
+
+
+🌐 3. Azure Virtual Network (VNet)
+
+Issue 1: VNet Peering breaks down with a Disconnected status
+ * Description: Virtual machines residing in two separate peered VNets lose cross-network communications entirely.
+ * Troubleshooting Steps:
+   * In the Azure Portal, open the Peerings blade under both VNets. Check if the status shows Initiated instead of Connected.
+   * Look for overlapping IP address spaces between the two target VNets.
+ * Resolution:
+   * Ensure peering requests are configured symmetrically: VNet A must peer to VNet B, and VNet B must peer to VNet A.
+   * If address spaces overlap, VNet peering cannot be established. You must deploy an Azure VPN Gateway or Azure Route Server to bridge the networks using Network Address Translation (NAT).
+
+Issue 2: Custom DNS configurations break internal name resolution
+ * Description: Systems within the VNet cannot resolve internal domain names or connect to private endpoint zones.
+ * Troubleshooting Steps:
+   * Run nslookup <target-domain> from a VM inside the VNet.
+   * Check the DNS servers settings blade on the VNet. Verify if it is set to "Custom" or "Azure-provided (Default)".
+ * Resolution:
+   * If using custom DNS servers (Active Directory/Infoblox), ensure they have conditional forwarders pointing to the Azure infrastructure IP 168.63.129.16 to resolve Azure Private Zones.
+   * Restart the VM operating system or renew its DHCP lease after making changes to VNet DNS settings.
+
+Issue 3: Subnet IP address exhaustion blocks new resource creation
+ * Description: Scaling out VM Scale Sets or deploying internal integration elements fails due to a lack of available IP addresses.
+ * Troubleshooting Steps:
+   * Review the Subnets blade inside your Virtual Network.
+   * Check the available IP count column. Remember that Azure reserves 5 IP addresses per subnet for its internal plumbing (e.g., .0 through .3 and the last IP).
+ * Resolution:
+   * Add a new non-overlapping address range prefix to the Virtual Network.
+   * Create a brand new subnet within that range to accommodate your growing application scale requirements.
+
+Issue 4: Asymmetric routing drops packets across Network Virtual Appliances (NVAs)
+ * Description: Traffic traveling through a firewall appliance or NVA drops intermittently or fails entirely.
+ * Troubleshooting Steps:
+   * Use Azure Network Watcher's Next Hop and Connection Troubleshoot tools.
+   * Check the Route Tables associated with both the source and destination subnets.
+ * Resolution:
+   * Ensure your User Defined Routes (UDR) force the return path traffic back through the exact same NVA instance.
+   * Enable Source NAT (SNAT) on the firewall/NVA to force symmetric traffic flow patterns.
+
+Issue 5: Network Security Group (NSG) rules conflict and block legitimate traffic
+ * Description: Applications fail to connect to specific ports, even though an explicit "Allow" rule exists in the NSG.
+ * Troubleshooting Steps:
+   * Open Azure Network Watcher and run IP Flow Verify. Pass the source IP, destination IP, port, and protocol.
+   * Examine the prioritized rules list. A higher priority (lower numeric value) rule might be evaluating first and blocking traffic.
+ * Resolution:
+   * Re-order NSG rules by altering their priority values so the explicit "Allow" rule runs before any sweeping "Deny" rule.
+
+
+⚖️ 4. Azure Load Balancer
+
+Issue 1: All backend pool instances show up as unhealthy in Health Probes
+ * Description: The load balancer stops distributing traffic completely, throwing HTTP 503 errors to external callers.
+ * Troubleshooting Steps:
+   * Look at the Health Probe Status metric in Azure Monitor.
+   * Connect directly to an individual backend VM's internal IP and attempt to query the health probe endpoint locally.
+ * Resolution:
+   * Fix application pool issues, local host firewalls, or binding configurations inside the VM OS so it responds to the probe path with an HTTP 200 OK.
+   * Ensure the host allows incoming traffic from the Azure infrastructure health probe source IP: 168.63.129.16.
+
+Issue 2: Uneven traffic distribution across backend servers
+ * Description: A single server in the backend pool experiences resource exhaustion while sister nodes sit completely idle.
+ * Troubleshooting Steps:
+   * Check the Load Balancer Load Balancing Rules configuration.
+   * Look at the Session Persistence setting (e.g., None, Client IP, or Client IP and Protocol).
+ * Resolution:
+   * If set to Client IP, clients behind a single corporate proxy NAT will stack onto one backend node. Change Session Persistence to None to achieve true round-robin distribution.
+
+Issue 3: SNAT port exhaustion causes outbound connection drops
+ * Description: Backend VMs initiating a high volume of concurrent outbound API calls to external third-party services experience intermittent timeout drops.
+ * Troubleshooting Steps:
+   * Monitor the SNAT Connection Count and Allocated SNAT Ports metrics for the Load Balancer.
+   * If the Failed SNAT Connections metric rises above zero, your pool has exhausted its source network address translation ports.
+ * Resolution:
+   * Assign additional frontend public IP addresses to the Load Balancer to expand the available pool of SNAT ports.
+   * Deploy an Azure NAT Gateway onto the backend subnet to achieve scalable outbound connectivity.
+
+Issue 4: Secondary IP configurations are not receiving traffic
+ * Description: Multi-tenant setups targeting secondary network interface IPs fail to process incoming load-balanced requests.
+ * Troubleshooting Steps:
+   * Verify the VM guest OS configuration.
+   * Check if the secondary IP address is explicitly bound within the operating system's network adapter settings.
+ * Resolution:
+   * Add the secondary IP manually inside the guest OS routing configuration (e.g., using Netsh on Windows or Netplan on Linux) so it can respond to packets sent to that interface.
+
+Issue 5: HA Ports rule configuration issues on Internal Load Balancers (ILB)
+ * Description: High Availability (HA) network virtual appliances fail to receive traffic across all ports simultaneously.
+ * Troubleshooting Steps:
+   * Check if the Load Balancer SKU is set to Basic.
+   * Verify if the Frontend IP configuration uses a Dynamic IP allocation method.
+ * Resolution:
+   * Upgrade the Internal Load Balancer to the Standard SKU (Basic SKU does not support the HA Ports feature).
+   * Set the Frontend IP configuration allocation style to Static.
+
+
+🌐 5. Azure App Services
+
+Issue 1: Web App crashes intermittently with HTTP 502.5 - Process Failure or HTTP 503
+ * Description: Users navigating to the web application encounter server error pages or runtime startup crashes.
+ * Troubleshooting Steps:
+   * Navigate to Diagnose and solve problems -> Web App Down.
+   * Open Advanced Tools (Kudu console) and check the application event logs under D:\home\LogFiles\eventlog.xml.
+   * Look for configuration anomalies or missing startup library errors.
+ * Resolution:
+   * Enable Application Logging (Filesystem) and Detailed Error Messages under the App Service logs blade.
+   * Fix incorrect app settings or missing environment variables. If it's a runtime issue, verify your project compilation target framework matches the App Service platform configuration (e.g., .NET or Node versions).
+
+Issue 2: App Service Plan CPU/Memory saturation triggers slow responses
+ * Description: All applications sitting on the shared App Service Plan become slow and unresponsive.
+ * Troubleshooting Steps:
+   * Check the CPU Percentage and Memory Percentage metrics of the App Service Plan.
+   * Identify if one specific app is leaking memory or running unoptimized loop processes.
+ * Resolution:
+   * Configure Autoscale rules to scale out horizontally by adding more instances when CPU thresholds exceed 70%.
+   * Isolate the problematic high-resource tenant app by shifting it into its own dedicated App Service Plan.
+
+Issue 3: Deployment Slot swaps fail or experience transient downtime
+ * Description: Swapping code from staging to production drops active user sessions or throws 500 errors during the transition phase.
+ * Troubleshooting Steps:
+   * Check if the app relies on slot-specific environment variables (Sticky Settings).
+   * Check for long application warmup behaviors.
+ * Resolution:
+   * Configure Application Initialization (web.config or code parameters) to force the staging site to execute warmup scripts before the swap takes place.
+   * Mark environment-dependent database connection strings as Slot Settings so they do not swap destinations incorrectly.
+
+Issue 4: Custom Domain configuration errors cause SSL/TLS certificate warnings
+ * Description: External users browsing your site encounter security risk warnings regarding mismatched hostnames.
+ * Troubleshooting Steps:
+   * Check the Custom domains blade. Ensure the domain verification TXT and CNAME records are verified.
+   * Check if the SSL binding type is set incorrectly or missing.
+ * Resolution:
+   * Bind an Azure Managed Certificate or upload your valid custom PFX certificate.
+   * Map the binding mode explicitly to SNI SSL (Server Name Indication) or IP-based SSL.
+
+Issue 5: VNet Integration connectivity failures to Backend Databases
+ * Description: The web application fails to query internal databases located inside an isolated Virtual Network subnet.
+ * Troubleshooting Steps:
+   * Access the Kudu Console (https://<app-name>.scm.azurewebsites.net).
+   * Go to the Debug Console and execute network utility checks: nameresolver.exe <db-hostname> and tcpping.exe <db-ip>:<port>.
+ * Resolution:
+   * Ensure the App Service subnet has regional VNet Integration enabled.
+   * Verify the target database subnet allows inbound traffic coming from the delegated App Service subnet range via NSG rules.
+
+
+🚦 6. Azure Traffic Manager
+
+Issue 1: Endpoints show a Degraded status, pulling them out of rotation
+ * Description: Traffic Manager stops routing clients to a specific regional endpoint, shifting all load onto remaining targets.
+ * Troubleshooting Steps:
+   * Check the Traffic Manager Configuration blade to identify the defined path, port, and protocol protocol used for health tracking.
+   * Use curl or a browser to test that exact path directly against the endpoint's public IP or target URL.
+ * Resolution:
+   * Update the endpoint application logic to return an HTTP 200 OK response back to the health checking framework.
+   * If the endpoint uses a custom domain, ensure your web server accepts host headers containing the endpoint's direct Azure domain name.
+
+Issue 2: Real-time DNS changes take a long time to propagate during a failover
+ * Description: An primary datacenter goes offline, but clients continue attempting to hit the failed endpoint for up to 10 minutes.
+ * Troubleshooting Steps:
+   * Review the TTL (Time to Live) configuration inside the Traffic Manager profile settings.
+   * Check the client local machine DNS cache state using ipconfig /displaydns.
+ * Resolution:
+   * Reduce the Traffic Manager DNS TTL down to 30 seconds to force client resolvers to check for updates frequently.
+   * Adjust the probe intervals and tolerated failure numbers down to shorten the structural discovery cycle.
+
+Issue 3: Geolocation routing rules direct users to distant, high-latency nodes
+ * Description: Users located in Europe are routed to an Asian datacenter instance, degrading performance.
+ * Troubleshooting Steps:
+   * Verify the client's local DNS resolver IP address. Traffic Manager calculates routing based on the source IP of the DNS resolver, not the client's actual terminal endpoint IP.
+   * Inspect your Traffic Manager Geographic Hierarchy mapping configuration.
+ * Resolution:
+   * Ensure the client isn't using an unoptimized or remote public DNS provider that routes name queries through a different continent.
+   * Refine the geographic grouping assignments within the Traffic Manager profile settings.
+
+Issue 4: Nested Traffic Manager Profiles fail to resolve correctly
+ * Description: Complex configurations combining weighted and geographic profiles return empty or failed DNS resolutions.
+ * Troubleshooting Steps:
+   * Map out the parent-to-child nested structural hierarchy.
+   * Ensure the child profile endpoints are actively reporting healthy statuses to their respective management layers.
+ * Resolution:
+   * Verify that child profiles are added using the explicit Nested Endpoint type rather than as external endpoint strings.
+
+Issue 5: Discrepancy between local ISP responses and Traffic Manager status
+ * Description: The Azure Portal claims all systems are healthy, but specific regional branches cannot resolve the profile string.
+ * Troubleshooting Steps:
+   * Perform a dig or nslookup track from the affected regional network location.
+   * Check if local firewalls are intercepting and dropping rapid external DNS updates.
+ * Resolution:
+   * Clear downstream intermediate proxy caches or configure internal network routing rules to directly trust the authoritative Azure DNS infrastructure.
+
+
+🔑 7. Azure Key Vault
+
+Issue 1: Applications receive an HTTP 403 (Forbidden) access policy error
+ * Description: Microservices fail to fetch connection strings or cryptographic keys during boot sequences.
+ * Troubleshooting Steps:
+   * Go to Key Vault -> Access configuration blade. Identify if it uses Azure RBAC or the legacy Access Policies model.
+   * Verify if the caller's Managed Identity or Service Principal has explicit permissions (e.g., Secret Get/List).
+ * Resolution:
+   * Grant the appropriate Entra ID identity the Key Vault Secrets User built-in role if using RBAC.
+   * If the vault is restricted to specific networks, whitelist your application's public outbound IP or its integrated VNet subnet.
+
+Issue 2: Key Vault requests hit HTTP 429 (Too Many Requests) rate-limiting
+ * Description: Applications experience timeouts or errors during high-concurrency periods.
+ * Troubleshooting Steps:
+   * Review Azure Monitor metrics for Total Requests and filter by Status Code = 429.
+   * Review vault utilization against the platform quota limits (e.g., 2,000 transactions per 10 seconds for standard secrets).
+ * Resolution:
+   * Caching: Rewrite application code to cache retrieved secrets locally for a set duration (e.g., 5-30 minutes) instead of querying the vault for every operation.
+   * Back-off: Implement an exponential back-off retry mechanism to smooth out sudden transaction spikes.
+
+Issue 3: Accidental deletion of critical secrets or the vault itself
+ * Description: An automation script or administrator deletes a production secret or vault instance.
+ * Troubleshooting Steps:
+   * Check if the Key Vault has Soft-Delete and Purge Protection properties enabled.
+ * Resolution:
+   * Recover a soft-deleted vault using the CLI command:
+     az keyvault recover --name <vault-name> --resource-group <rg-name>
+   * Restore an individual deleted secret via the Managed Deleted Secrets UI options in the Portal.
+
+Issue 4: Expired certificates trigger downstream application outages
+ * Description: Internal application APIs break because an automated Key Vault certificate reached its expiration date.
+ * Troubleshooting Steps:
+   * Open the Certificates blade inside the Key Vault.
+   * Inspect the expiration date and validation metrics.
+ * Resolution:
+   * Configure Contacts inside the Key Vault to receive automated alerts 30 days before expiration.
+   * Set up an Issuance Policy to automatically auto-renew certificates via integrated certification authorities like DigiCert or GlobalSign.
+
+Issue 5: Network firewall blocking Azure internal services from reading secrets
+ * Description: Deployment services (like Azure App Service or Azure Pipelines) fail to pull vault secrets even though permissions are correct.
+ * Troubleshooting Steps:
+   * Check the Key Vault Networking firewall settings.
+   * See if the setting is restricted to specific private networks.
+ * Resolution:
+   * Check the checkbox option: Allow trusted Microsoft services to bypass this firewall.
+
+
+📊 8. Azure Monitor
+
+Issue 1: Diagnostic Logs are missing from Log Analytics Workspaces
+ * Description: Administrators find empty query tables when running KQL investigations on system components.
+ * Troubleshooting Steps:
+   * Check the target resource's Diagnostic Settings blade.
+   * Verify that the checkmarks for the required logs are enabled and pointed to the correct Log Analytics Workspace.
+ * Resolution:
+   * Enable missing categories in the Diagnostic Setting configuration.
+   * Wait up to 10-15 minutes for new ingestion channels to establish pipelines and index historical data records.
+
+Issue 2: Missing Application Insights metrics from production code
+ * Description: Developers see live user traffic patterns on servers, but the Application Insights dashboard reports zero active metrics.
+ * Troubleshooting Steps:
+   * Verify if the application configuration file holds the correct InstrumentationKey or modern ConnectionString.
+   * Inspect local logs to verify if outbound traffic to Application Insights endpoints is being blocked by a firewall.
+ * Resolution:
+   * Migrate code configurations away from deprecated Instrumentation Keys to use modern Connection Strings.
+   * Open outbound firewall pathways to the required regional Azure Monitor telemetry endpoints.
+
+Issue 3: Log Analytics Data Ingestion capping drops incoming monitoring data
+ * Description: Monitoring dashboards go blank late in the evening every day.
+ * Troubleshooting Steps:
+   * Open the Log Analytics Workspace -> Usage and estimated costs -> Daily Cap.
+   * Check if the workspace is hitting its hard daily volume ingestion limit (GB/day).
+ * Resolution:
+   * Adjust or remove the daily cap if complete visibility is required.
+   * Tune diagnostic collection filters to exclude high-volume, low-value trace logs (like verbose debugging metrics).
+
+Issue 4: High volume of false-positive metric alerts floods operations teams
+ * Description: On-call teams experience alert fatigue due to static threshold alerts firing during normal transient resource spikes.
+ * Troubleshooting Steps:
+   * Review the historic metric evaluation periods.
+ * Resolution:
+   * Switch alert rules from using Static Thresholds to using Dynamic Thresholds. This uses built-in machine learning to calculate baseline behavior variations over time.
+
+Issue 5: Action Groups fail to deliver Webhook or Email alerts
+ * Description: Critical alert states trigger internally within Azure Monitor, but no external notifications land in ITSM tools or email boxes.
+ * Troubleshooting Steps:
+   * Check the Action Groups configuration blade.
+   * Review the Alert History log to track execution status details.
+ * Resolution:
+   * If using webhooks, ensure the recipient endpoint does not require custom headers that Azure cannot supply, and that it returns a valid HTTP 2xx response.
+   * Have your email administrators whitelist messages coming from azure-noreply@microsoft.com.
+
+
+🛡️ 9. Azure Role-Based Access Control (RBAC)
+
+Issue 1: Users face authorization blocks due to RBAC assignment propagation lag
+ * Description: A user is assigned a role like "Contributor", but they continue to receive access denied errors when creating resources.
+ * Troubleshooting Steps:
+   * Verify the assignment state using Azure CLI: az role assignment list --assignee <user-email>.
+   * Check if the assignment was made at a high parent level (e.g., Management Group or Subscription).
+ * Resolution:
+   * Wait: RBAC changes can take up to 5-10 minutes to propagate through global replication caches.
+   * Session Refresh: Have the user log out of the Azure Portal, clear browser cookies, and log back in to force a token refresh.
+
+Issue 2: Role assignment limits are reached on a subscription scope
+ * Description: Administrators receive errors stating no more role assignments can be created within the subscription.
+ * Troubleshooting Steps:
+   * Review your current assignment density. Azure subscriptions enforce a hard limit of 4,000 role assignments per subscription.
+ * Resolution:
+   * Consolidate permissions by assigning roles to Entra ID Groups rather than assigning them directly to individual users.
+   * Clean up old or orphaned service principal assignments using automated audit scripts.
+
+Issue 3: Custom Role definitions throw errors during creation
+ * Description: Deploying custom JSON role schemas via infrastructure-as-code fails with validation exceptions.
+ * Troubleshooting Steps:
+   * Inspect the JSON file syntax.
+   * Look at the AssignableScopes property array.
+ * Resolution:
+   * Ensure the AssignableScopes contains explicit valid structural resource paths (e.g., "/subscriptions/{subscription-id}").
+   * Verify that actions listed under Actions or NotActions use valid resource provider path naming conventions.
+
+Issue 4: Deny Assignments block access for high-level Administrators
+ * Description: A Subscription Owner cannot modify specific resources, receiving unexpected access denials.
+ * Troubleshooting Steps:
+   * Go to the resource's Access Control (IAM) blade -> Deny assignments tab.
+   * Check if the resource is managed by a system component (like Azure Blueprints or Azure Managed Applications).
+ * Resolution:
+   * These structural locks prevent manual configuration drift on system-managed resources. To change them, you must update or remove the underlying parent blueprint or deployment definition.
+
+Issue 5: "Classic Administrators" permissions conflict with modern RBAC controls
+ * Description: Legacy operators retain access to resources despite modern RBAC cleanup efforts.
+ * Troubleshooting Steps:
+   * Check the Access Control (IAM) blade and select the Classic administrators tab.
+   * Look for Co-Administrators or Service Administrator assignments.
+ * Resolution:
+   * Remove legacy identities from the Classic Administrators panel and migrate their access tracking entirely to modern Azure RBAC roles.
+
+
+🌐 10. Azure DNS
+
+Issue 1: Public DNS records do not resolve outside the local environment
+ * Description: External internet users cannot resolve public web routing domains hosted on Azure DNS zones.
+ * Troubleshooting Steps:
+   * Run nslookup -type=ns <your-domain> against a public resolver (like Google 8.8.8.8).
+   * Check the Name Servers assigned to your zone by Azure, and compare them against the delegation records at your domain registrar.
+ * Resolution:
+   * Log into your domain registrar account (e.g., GoDaddy, Namecheap) and replace the default name servers with the four unique Azure DNS name servers provided in your Azure DNS zone overview blade.
+
+Issue 2: Private DNS Zone records do not resolve inside the target VNet
+ * Description: Internal applications fail to resolve private endpoints, hitting public IP infrastructure instead.
+ * Troubleshooting Steps:
+   * Go to the Private DNS zone blade.
+   * Check the Virtual network links tab.
+ * Resolution:
+   * Link the Private DNS Zone explicitly to the specific Virtual Network where the resolving client resources reside.
+   * Turn on the Enable auto-registration feature if you want Azure to automatically manage DNS records for VMs built in that VNet.
+
+Issue 3: DNS resolution delays due to long TTL configurations
+ * Description: Failover systems or IP migrations are completed, but clients continue routing to old destination targets.
+ * Troubleshooting Steps:
+   * Query the record details via command line to read the current TTL values.
+ * Resolution:
+   * Before performing infrastructure migrations, temporarily lower the record TTL (Time to Live) to 60 seconds. After migrations stabilize, raise it back to standard values (e.g., 3600 seconds) to optimize caching efficiency.
+
+Issue 4: DNS record creation blocks due to name collision constraints
+ * Description: Attempts to add new server records fail with errors stating the record name is already in use.
+ * Troubleshooting Steps:
+   * Check if an existing CNAME record uses the same alias name.
+ * Resolution:
+   * Under DNS standards, a CNAME record cannot coexist with another record using the exact same name (e.g., an A record). Delete conflicting records before creating the new routing entry.
+
+Issue 5: Cross-tenant Private DNS resolution failures
+ * Description: VMs in Sub-Company A's subscription cannot resolve internal endpoints managed by Sub-Company B's private zones.
+ * Troubleshooting Steps:
+   * Check if the cross-tenant VNets are linked to the private DNS zones.
+   * Verify if cross-tenant network access permissions are allowed.
+ * Resolution:
+   * Authorize and create cross-tenant Virtual Network Links using Azure CLI/PowerShell by passing the target resource IDs and appropriate administrative credentials.
+
+
+🗄️ 11. Azure SQL Database
+
+Issue 1: Connections time out with an Elastic Pools/DTU saturation error
+ * Description: Applications experience severe database query response delays and frequent connection drops.
+ * Troubleshooting Steps:
+   * Navigate to the SQL Database/Elastic Pool resource -> Metrics.
+   * Plot CPU Percentage, Data IO Percentage, and Log IO Percentage.
+ * Resolution:
+   * Scale: Scale up the DTU limit or vCore assignment tier for the database or pool.
+   * Optimize: Use Query Performance Insight to find high-cost queries, then apply missing indexes or fix unoptimized query logic.
+
+Issue 2: Client connections are blocked by the SQL Server Firewall
+ * Description: Applications or developer tools throw errors stating: “Client with IP address 'xxx.xxx.xxx.xxx' is not allowed to access the server.”
+ * Troubleshooting Steps:
+   * Note the specific client IP address shown in the connection error message text.
+   * Go to the Azure SQL Logical Server -> Networking blade.
+ * Resolution:
+   * Add the client's public IP address to the firewall exception rules list.
+   * Toggle the option Allow Azure services and resources to access this server to True if internal Azure apps require connectivity.
+
+Issue 3: High TempDB space allocation utilization causes database transaction freezes
+ * Description: The database rejects write queries, throwing errors indicating storage space exhaustion within TempDB.
+ * Troubleshooting Steps:
+   * Run diagnostic queries using system dynamic management views (sys.dm_db_file_space_usage).
+   * Identify large unindexed joins, sorting operations, or heavy use of temporary tables.
+ * Resolution:
+   * Optimize query code to minimize temporary object creation.
+   * Break large batch transactions down into smaller, sequential chunks to allow TempDB to clear space organically.
+
+Issue 4: Database connectivity drops during automated Azure platform failovers
+ * Description: Applications experience transient connection losses lasting up to 10-30 seconds.
+ * Troubleshooting Steps:
+   * Check the Azure SQL Resource Health history to see if a platform maintenance failover occurred.
+ * Resolution:
+   * Implement robust connection retry logic (such as the execution policies built into Entity Framework or Polly) to handle these brief, transient reconnection windows smoothly.
+
+Issue 5: Maximum storage limits reached on standard tiers
+ * Description: Application data loading pipelines crash with errors stating the database has reached its maximum size quota.
+ * Troubleshooting Steps:
+   * Check the database Storage Used metric against the allocated data maximums.
+ * Resolution:
+   * Increase the max data storage allocation size slider within the portal scaling configuration blade, or upgrade the storage tier class if the current tier is maxed out.
+
+
+🔑 12. Azure Key Vault (Repeated in request, treating as Duplicate Slot for Extended Vault Operations)
+
+Issue 1: Managed Identities fail to authenticate to the Vault during local development
+ * Description: Code runs perfectly when deployed to Azure App Services, but fails with credential exceptions when run locally on developer laptops.
+ * Troubleshooting Steps:
+   * Examine the application initialization code to see if it uses DefaultAzureCredential().
+   * Check if the developer is signed into their local development environment tools.
+ * Resolution:
+   * Have developers log into the Azure CLI (az login) or Visual Studio using an identity that has explicit Secret User permissions on the Key Vault. DefaultAzureCredential will then pick up those local credentials during development.
+
+Issue 2: Private Endpoint implementation breaks public cloud automation pipelines
+ * Description: Turning on private endpoints to secure the vault blocks external DevOps deployment tools from injection tasks.
+ * Troubleshooting Steps:
+   * Check the Networking tab to verify public access is disabled.
+ * Resolution:
+   * Deploy Self-Hosted DevOps Agents inside the same Virtual Network (or peered networks) where the Key Vault's Private Endpoint resides.
+
+Issue 3: Restoring a deleted secret fails due to name collision constraints
+ * Description: Attempts to recreate a secret throw errors stating the name already exists, even though it is not visible in the secrets list.
+ * Troubleshooting Steps:
+   * Check if the secret was recently deleted and is currently sitting in a Soft-Deleted state.
+ * Resolution:
+   * Either purge the soft-deleted secret entirely (if purge protection is disabled) or use the Recover action to bring the historical secret back into an active state.
+
+Issue 4: Secret values return outdated data after an infrastructure rotation
+ * Description: Automation updates database passwords in the vault, but applications continue trying to connect using old credentials.
+ * Troubleshooting Steps:
+   * Check if the application code caches secrets indefinitely without an expiration or refresh window.
+ * Resolution:
+   * Modify your code to implement a Cache-Aside pattern with a strict Time-to-Live (TTL), or use an event-driven architecture with Azure Event Grid to notify applications to clear their cache whenever a secret changes.
+
+Issue 5: Key Vault deployment templates fail with a VaultAlreadyExists error
+ * Description: ARM/Bicep pipelines fail when redeploying a resource group that contains a previously deleted Key Vault.
+ * Troubleshooting Steps:
+   * Verify if a soft-deleted vault with the exact same name is still being retained by the Azure platform.
+ * Resolution:
+   * Add logic to your deployment pipelines to check for soft-deleted vaults, or change the naming convention to ensure vault names are globally unique across your deployments.
+
